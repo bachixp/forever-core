@@ -1,0 +1,477 @@
+/*
+ * This file is part of the TrinityCore Project. See AUTHORS file for Copyright information
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation; either version 2 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "ItemTemplate.h"
+#include "DB2Stores.h"
+#include "Player.h"
+#include "World.h"
+
+int32 const SocketColorToGemTypeMask[31] =
+{
+    0,
+    SOCKET_COLOR_META,
+    SOCKET_COLOR_RED,
+    SOCKET_COLOR_YELLOW,
+    SOCKET_COLOR_BLUE,
+    SOCKET_COLOR_HYDRAULIC,
+    SOCKET_COLOR_COGWHEEL,
+    SOCKET_COLOR_RED | SOCKET_COLOR_YELLOW | SOCKET_COLOR_BLUE,
+    SOCKET_COLOR_RELIC_IRON,
+    SOCKET_COLOR_RELIC_BLOOD,
+    SOCKET_COLOR_RELIC_SHADOW,
+    SOCKET_COLOR_RELIC_FEL,
+    SOCKET_COLOR_RELIC_ARCANE,
+    SOCKET_COLOR_RELIC_FROST,
+    SOCKET_COLOR_RELIC_FIRE,
+    SOCKET_COLOR_RELIC_WATER,
+    SOCKET_COLOR_RELIC_LIFE,
+    SOCKET_COLOR_RELIC_WIND,
+    SOCKET_COLOR_RELIC_HOLY,
+    SOCKET_COLOR_PUNCHCARD_RED,
+    SOCKET_COLOR_PUNCHCARD_YELLOW,
+    SOCKET_COLOR_PUNCHCARD_BLUE,
+    SOCKET_COLOR_DOMINATION_BLOOD | SOCKET_COLOR_DOMINATION_FROST | SOCKET_COLOR_DOMINATION_UNHOLY,
+    SOCKET_COLOR_CYPHER,
+    SOCKET_COLOR_TINKER,
+    SOCKET_COLOR_PRIMORDIAL,
+    SOCKET_COLOR_FRAGRANCE,
+    SOCKET_COLOR_SINGING_THUNDER,
+    SOCKET_COLOR_SINGING_SEA,
+    SOCKET_COLOR_SINGING_WIND,
+    SOCKET_COLOR_FIBER
+};
+
+char const* ItemTemplate::GetName(LocaleConstant locale) const
+{
+    if (ExtendedData->Display[locale][0] == '\0')
+        return GetDefaultLocaleName();
+
+    return ExtendedData->Display[locale];
+}
+
+bool ItemTemplate::HasSignature() const
+{
+    return GetMaxStackSize() == 1 &&
+        GetClass() != ITEM_CLASS_CONSUMABLE &&
+        GetClass() != ITEM_CLASS_QUEST &&
+        !HasFlag(ITEM_FLAG_NO_CREATOR) &&
+        GetId() != ITEM_HEARTHSTONE;
+}
+
+bool ItemTemplate::CanChangeEquipStateInCombat() const
+{
+    switch (GetInventoryType())
+    {
+        case INVTYPE_RELIC:
+        case INVTYPE_SHIELD:
+        case INVTYPE_HOLDABLE:
+            return true;
+        default:
+            break;
+    }
+
+    switch (GetClass())
+    {
+        case ITEM_CLASS_WEAPON:
+        case ITEM_CLASS_PROJECTILE:
+            return true;
+    }
+
+    return false;
+}
+
+uint32 ItemTemplate::GetSkill() const
+{
+    // Classic 1.60: Thrown (SkillLine 176) is a weapon skill again; retail dropped it, so a thrown weapon had no skill at all:
+    // it never missed and its skill never rose (Discord, checkitout1333 2026-11-17, an Undead rogue's Thrown stayed at 1)
+    static constexpr uint32 SkillThrown = 176;
+    static constexpr uint32 ItemWeaponSkills[MAX_ITEM_SUBCLASS_WEAPON] =
+    {
+        SKILL_AXES,             SKILL_TWO_HANDED_AXES, SKILL_BOWS,   SKILL_GUNS,              SKILL_MACES,
+        SKILL_TWO_HANDED_MACES, SKILL_POLEARMS,        SKILL_SWORDS, SKILL_TWO_HANDED_SWORDS, SKILL_WARGLAIVES,
+        SKILL_STAVES,           0,                     0,            SKILL_FIST_WEAPONS,      0,
+        SKILL_DAGGERS,          SkillThrown,           0,            SKILL_CROSSBOWS,         SKILL_WANDS,
+        SKILL_FISHING
+    };
+
+    static constexpr uint32 ItemArmorSkills[MAX_ITEM_SUBCLASS_ARMOR] =
+    {
+        0, SKILL_CLOTH, SKILL_LEATHER, SKILL_MAIL, SKILL_PLATE_MAIL, 0, SKILL_SHIELD, 0, 0, 0, 0, 0
+    };
+
+    static constexpr uint32 ItemProfessionSkills[MAX_ITEM_SUBCLASS_PROFESSION] =
+    {
+        SKILL_BLACKSMITHING, SKILL_LEATHERWORKING, SKILL_ALCHEMY,     SKILL_HERBALISM,  SKILL_COOKING,
+        SKILL_MINING,        SKILL_TAILORING,      SKILL_ENGINEERING, SKILL_ENCHANTING, SKILL_FISHING,
+        SKILL_SKINNING,      SKILL_JEWELCRAFTING,  SKILL_INSCRIPTION, SKILL_ARCHAEOLOGY
+    };
+
+    switch (GetClass())
+    {
+        case ITEM_CLASS_WEAPON:
+            if (GetSubClass() >= MAX_ITEM_SUBCLASS_WEAPON)
+                return 0;
+            else
+                return ItemWeaponSkills[GetSubClass()];
+        case ITEM_CLASS_ARMOR:
+            if (GetSubClass() >= MAX_ITEM_SUBCLASS_ARMOR)
+                return 0;
+            else
+                return ItemArmorSkills[GetSubClass()];
+        case ITEM_CLASS_PROFESSION:
+            if (GetSubClass() >= MAX_ITEM_SUBCLASS_PROFESSION)
+                return 0;
+            else
+                return ItemProfessionSkills[GetSubClass()];
+        default:
+            return 0;
+    }
+}
+
+char const* ItemTemplate::GetDefaultLocaleName() const
+{
+    return ExtendedData->Display[sWorld->GetDefaultDbcLocale()];
+}
+
+uint32 ItemTemplate::GetArmor(uint32 itemLevel) const
+{
+    uint32 quality = ItemQualities(GetQuality()) != ITEM_QUALITY_HEIRLOOM ? ItemQualities(GetQuality()) : ITEM_QUALITY_RARE;
+    if (quality > ITEM_QUALITY_ARTIFACT)
+        return 0;
+
+    // all items but shields
+    if (GetClass() != ITEM_CLASS_ARMOR || GetSubClass() != ITEM_SUBCLASS_ARMOR_SHIELD)
+    {
+        ItemArmorQualityEntry const* armorQuality = sItemArmorQualityStore.LookupEntry(itemLevel);
+        ItemArmorTotalEntry const* armorTotal = sItemArmorTotalStore.LookupEntry(itemLevel);
+        if (!armorQuality || !armorTotal)
+            return 0;
+
+        uint32 inventoryType = GetInventoryType();
+        if (inventoryType == INVTYPE_ROBE)
+            inventoryType = INVTYPE_CHEST;
+
+        ArmorLocationEntry const* location = sArmorLocationStore.LookupEntry(inventoryType);
+        if (!location)
+            return 0;
+
+        if (GetSubClass() < ITEM_SUBCLASS_ARMOR_CLOTH || GetSubClass() > ITEM_SUBCLASS_ARMOR_PLATE)
+            return 0;
+
+        float total = 1.0f;
+        float locationModifier = 1.0f;
+        switch (GetSubClass())
+        {
+            case ITEM_SUBCLASS_ARMOR_CLOTH:
+                total = armorTotal->Cloth;
+                locationModifier = location->Clothmodifier;
+                break;
+            case ITEM_SUBCLASS_ARMOR_LEATHER:
+                total = armorTotal->Leather;
+                locationModifier = location->Leathermodifier;
+                break;
+            case ITEM_SUBCLASS_ARMOR_MAIL:
+                total = armorTotal->Mail;
+                locationModifier = location->Chainmodifier;
+                break;
+            case ITEM_SUBCLASS_ARMOR_PLATE:
+                total = armorTotal->Plate;
+                locationModifier = location->Platemodifier;
+                break;
+            default:
+                break;
+        }
+
+        return uint32(armorQuality->Qualitymod[quality] * total * locationModifier + 0.5f);
+    }
+
+    // shields
+    ItemArmorShieldEntry const* shield = sItemArmorShieldStore.LookupEntry(itemLevel);
+    if (!shield)
+        return 0;
+
+    return uint32(shield->Quality[quality] + 0.5f);
+}
+
+float ItemTemplate::GetTableDPS(uint32 itemLevel) const
+{
+    uint32 quality = ItemQualities(GetQuality()) != ITEM_QUALITY_HEIRLOOM ? ItemQualities(GetQuality()) : ITEM_QUALITY_RARE;
+    if (GetClass() != ITEM_CLASS_WEAPON || quality > ITEM_QUALITY_ARTIFACT)
+        return 0.0f;
+
+    float dps = 0.0f;
+    switch (GetInventoryType())
+    {
+        case INVTYPE_AMMO:
+            dps = sItemDamageAmmoStore.AssertEntry(itemLevel)->Quality[quality];
+            break;
+        case INVTYPE_2HWEAPON:
+            if (HasFlag(ITEM_FLAG2_CASTER_WEAPON))
+                dps = sItemDamageTwoHandCasterStore.AssertEntry(itemLevel)->Quality[quality];
+            else
+                dps = sItemDamageTwoHandStore.AssertEntry(itemLevel)->Quality[quality];
+            break;
+        case INVTYPE_RANGED:
+        case INVTYPE_THROWN:
+        case INVTYPE_RANGEDRIGHT:
+            switch (GetSubClass())
+            {
+                case ITEM_SUBCLASS_WEAPON_WAND:
+                    dps = sItemDamageOneHandCasterStore.AssertEntry(itemLevel)->Quality[quality];
+                    break;
+                case ITEM_SUBCLASS_WEAPON_BOW:
+                case ITEM_SUBCLASS_WEAPON_GUN:
+                case ITEM_SUBCLASS_WEAPON_CROSSBOW:
+                    if (HasFlag(ITEM_FLAG2_CASTER_WEAPON))
+                        dps = sItemDamageTwoHandCasterStore.AssertEntry(itemLevel)->Quality[quality];
+                    else
+                        dps = sItemDamageTwoHandStore.AssertEntry(itemLevel)->Quality[quality];
+                    break;
+                default:
+                    break;
+            }
+            break;
+        case INVTYPE_WEAPON:
+        case INVTYPE_WEAPONMAINHAND:
+        case INVTYPE_WEAPONOFFHAND:
+            if (HasFlag(ITEM_FLAG2_CASTER_WEAPON))
+                dps = sItemDamageOneHandCasterStore.AssertEntry(itemLevel)->Quality[quality];
+            else
+                dps = sItemDamageOneHandStore.AssertEntry(itemLevel)->Quality[quality];
+            break;
+        default:
+            break;
+    }
+
+    return dps;
+}
+
+// Classic 1.60 (WoW Forever): the table DPS with a reduced caster weapon's share, 2/3 one-hand, 29/39 two-hand (EV-0097). The flag is
+// ItemSparse Flags[3] 0x100 (retail's REGULATED_COMMODITY bit); a random suffix can set it too (Item::GetClassicWeaponDPS).
+float ItemTemplate::GetClassicDPS(uint32 itemLevel, bool reducedCasterDps) const
+{
+    float dps = GetDPS(itemLevel);
+    // a classic_item_damage row is already the in-game range, caster share included
+    if (reducedCasterDps && ClassicMinDamage <= 0.0f)
+    {
+        switch (GetInventoryType())
+        {
+            case INVTYPE_WEAPON:
+            case INVTYPE_WEAPONMAINHAND:
+            case INVTYPE_WEAPONOFFHAND:
+                dps *= 2.0f / 3.0f;
+                break;
+            case INVTYPE_2HWEAPON:
+                dps *= 29.0f / 39.0f;
+                break;
+            default:
+                break;
+        }
+    }
+    return dps;
+}
+
+// Classic 1.60 (WoW Forever): an armor item's green bonus armor, stored as its ItemSparse QualityModifier (Tree Bark Jacket +60)
+float ItemTemplate::GetClassicBonusArmor() const
+{
+    if (GetClass() != ITEM_CLASS_ARMOR || GetQualityModifier() <= 0.0f)
+        return 0.0f;
+    return std::floor(GetQualityModifier());
+}
+
+// Classic 1.60: a weapon with a vanilla damage row (classic_item_damage) uses it at its own item level; at another item level the
+// vanilla damage follows the item level table by the same ratio
+float ItemTemplate::GetClassicDamageScale(uint32 itemLevel) const
+{
+    uint32 baseItemLevel = GetBaseItemLevel();
+    if (itemLevel == baseItemLevel)
+        return 1.0f;
+
+    float baseDps = GetTableDPS(baseItemLevel);
+    return baseDps > 0.0f ? GetTableDPS(itemLevel) / baseDps : 1.0f;
+}
+
+float ItemTemplate::GetDPS(uint32 itemLevel) const
+{
+    if (ClassicMinDamage > 0.0f && GetDelay())
+        return (ClassicMinDamage + ClassicMaxDamage) * 0.5f * GetClassicDamageScale(itemLevel) / (GetDelay() * 0.001f);
+
+    return GetTableDPS(itemLevel);
+}
+
+void ItemTemplate::GetDamage(uint32 itemLevel, float& minDamage, float& maxDamage) const
+{
+    if (FixedMaxDamage > 0.0f)
+    {
+        minDamage = FixedMinDamage;
+        maxDamage = FixedMaxDamage;
+        return;
+    }
+
+    minDamage = maxDamage = 0.0f;
+    if (ClassicMinDamage > 0.0f && GetDelay())
+    {
+        float scale = GetClassicDamageScale(itemLevel);
+        minDamage = ClassicMinDamage * scale;
+        maxDamage = ClassicMaxDamage * scale;
+        return;
+    }
+
+    float dps = GetTableDPS(itemLevel);
+    if (dps > 0.0f)
+    {
+        float avgDamage = dps * GetDelay() * 0.001f;
+        minDamage = (GetDmgVariance() * -0.5f + 1.0f) * avgDamage;
+        maxDamage = floor(float(avgDamage * (GetDmgVariance() * 0.5f + 1.0f) + 0.5f));
+    }
+}
+
+// Classic 1.60 (WoW Forever): a weapon flagged CASTER_SPELL_POWER (ItemSparse Flags[3] 0x200, retail's CREATE_LOOT_IMMEDIATELY bit) carries
+// 20000 x budget / 10000 spell power, one flagged CASTER_HEALING_POWER (0x400, retail's GENERATE_LOOT_SPEC_ITEM) 37600 x budget / 10000
+// healing and a third of that as spell damage, each rounded down, on top of its own stats; budget = RandPropPoints[item level], the
+// quality's first column. This gives the in-game tooltip of all 150 flagged weapons: Simone's Cultivating Hammer "healing done by up to
+// 139 and damage done by up to 46" (wowsims/forever, MIT, tools/database/dbc/item.go addCasterSpellPower, docs/evidence EV-0112).
+void ItemTemplate::GetClassicCasterPower(uint32 itemLevel, int32& spellPower, int32& healing, int32& damage) const
+{
+    spellPower = healing = damage = 0;
+    bool const spell = HasFlag(ITEM_FLAG4_CREATE_LOOT_IMMEDIATELY);
+    bool const heal = HasFlag(ITEM_FLAG4_GENERATE_LOOT_SPEC_ITEM);
+    if (GetClass() != ITEM_CLASS_WEAPON || (!spell && !heal))
+        return;
+
+    RandPropPointsEntry const* points = sRandPropPointsStore.LookupEntry(itemLevel);
+    if (!points)
+        return;
+
+    int32 budget = 0;
+    switch (GetQuality())
+    {
+        case ITEM_QUALITY_UNCOMMON: budget = int32(points->Good[0]); break;
+        case ITEM_QUALITY_RARE:     budget = int32(points->Superior[0]); break;
+        case ITEM_QUALITY_EPIC:
+        case ITEM_QUALITY_LEGENDARY:
+        case ITEM_QUALITY_ARTIFACT: budget = int32(points->Epic[0]); break;
+        default: return;
+    }
+
+    if (heal)
+    {
+        healing = 37600 * budget / 10000;
+        damage = healing / 3;
+        return;
+    }
+    spellPower = 20000 * budget / 10000;
+}
+
+bool ItemTemplate::IsUsableByLootSpecialization(Player const* player, bool alwaysAllowBoundToAccount) const
+{
+    if (HasFlag(ITEM_FLAG_IS_BOUND_TO_ACCOUNT) && alwaysAllowBoundToAccount)
+        return true;
+
+    uint32 spec = player->GetLootSpecId();
+    if (!spec)
+        spec = AsUnderlyingType(player->GetPrimarySpecialization());
+    if (!spec)
+        spec = player->GetDefaultSpecId();
+
+    ChrSpecializationEntry const* chrSpecialization = sChrSpecializationStore.LookupEntry(spec);
+    if (!chrSpecialization)
+        return false;
+
+    std::size_t levelIndex = 0;
+    if (player->GetLevel() >= 110)
+        levelIndex = 2;
+    else if (player->GetLevel() > 40)
+        levelIndex = 1;
+
+    return Specializations[levelIndex].test(CalculateItemSpecBit(chrSpecialization));
+}
+
+std::size_t ItemTemplate::CalculateItemSpecBit(ChrSpecializationEntry const* spec)
+{
+    return (spec->ClassID - 1) * MAX_SPECIALIZATIONS + spec->OrderIndex;
+}
+
+TransmogOutfitSlotOption ItemTemplate::GetWeaponTransmogOutfitSlotOption() const
+{
+    switch (GetClass())
+    {
+        case ITEM_CLASS_WEAPON:
+            switch (GetSubClass())
+            {
+                case ITEM_SUBCLASS_WEAPON_AXE2:
+                case ITEM_SUBCLASS_WEAPON_MACE2:
+                case ITEM_SUBCLASS_WEAPON_SWORD2:
+                case ITEM_SUBCLASS_WEAPON_STAFF:
+                case ITEM_SUBCLASS_WEAPON_POLEARM:
+                    return TransmogOutfitSlotOption::TwoHandedWeapon;
+                case ITEM_SUBCLASS_WEAPON_BOW:
+                case ITEM_SUBCLASS_WEAPON_GUN:
+                case ITEM_SUBCLASS_WEAPON_CROSSBOW:
+                    return TransmogOutfitSlotOption::RangedWeapon;
+                case ITEM_SUBCLASS_WEAPON_AXE:
+                case ITEM_SUBCLASS_WEAPON_MACE:
+                case ITEM_SUBCLASS_WEAPON_SWORD:
+                case ITEM_SUBCLASS_WEAPON_WARGLAIVES:
+                case ITEM_SUBCLASS_WEAPON_FIST_WEAPON:
+                case ITEM_SUBCLASS_WEAPON_DAGGER:
+                    return TransmogOutfitSlotOption::OneHandedWeapon;
+                default:
+                    break;
+            }
+            break;
+        case ITEM_CLASS_ARMOR:
+            switch (GetInventoryType())
+            {
+                case INVTYPE_SHIELD:
+                    return TransmogOutfitSlotOption::Shield;
+                case INVTYPE_HOLDABLE:
+                    return TransmogOutfitSlotOption::OffHand;
+                // Classic 1.60: the armor slots keep one appearance per armor type (TransmogOutfitSlotOption.db2 options 12-15)
+                case INVTYPE_HEAD:
+                case INVTYPE_SHOULDERS:
+                case INVTYPE_CHEST:
+                case INVTYPE_ROBE:
+                case INVTYPE_WAIST:
+                case INVTYPE_LEGS:
+                case INVTYPE_FEET:
+                case INVTYPE_WRISTS:
+                case INVTYPE_HANDS:
+                    switch (GetSubClass())
+                    {
+                        case ITEM_SUBCLASS_ARMOR_CLOTH:
+                            return TransmogOutfitSlotOption::ArmorCloth;
+                        case ITEM_SUBCLASS_ARMOR_LEATHER:
+                            return TransmogOutfitSlotOption::ArmorLeather;
+                        case ITEM_SUBCLASS_ARMOR_MAIL:
+                            return TransmogOutfitSlotOption::ArmorMail;
+                        case ITEM_SUBCLASS_ARMOR_PLATE:
+                            return TransmogOutfitSlotOption::ArmorPlate;
+                        default:
+                            break;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            break;
+        default:
+            break;
+    }
+
+    return TransmogOutfitSlotOption::None;
+}
